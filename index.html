@@ -611,14 +611,14 @@ insertStr = name + '\n';
 const charBefore2 = cursorPos > 1 ? fullText[cursorPos - 2] : null;
 if (charBefore2 === '\n' || charBefore2 === null) {
 // already have blank line
-insertStr = name + '\n';
+insertStr = name + '';
 } else {
 // add one more newline to create blank line
-insertStr = '\n' + name + '\n';
+insertStr = '\n' + name + '';
 }
 } else {
 // cursor is mid-line: break the line, add blank line, then name
-insertStr = '\n\n' + name + '\n';
+insertStr = '\n\n' + name + '';
 }
 
 // After speaker name, ensure we're on a new line ready to type
