@@ -780,8 +780,10 @@ let saveTimer    = null;
 let headerOpen   = true;
 
 // Search state
-let searchMatches = [];
-let searchCurrent = 0;
+let searchMatches       = [];
+let searchCurrent       = 0;
+let isReplacing         = false;
+let searchRefreshTimer  = null;
 
 // ── QUILL INIT ─────────────────────────────────────────────
 const quill = new Quill('#editor', {
@@ -796,17 +798,34 @@ if (saved) {
 }
 updateCharCount();
 
-quill.on('text-change', () => {
+quill.on('text-change', (delta, oldDelta, source) => {
   updateCharCount();
+  // SILENT = highlight-only changes; skip save and recursive search refresh
+  if (source === Quill.sources.SILENT) return;
   scheduleSave();
-  if (searchMatches.length) refreshSearch();
+  if (!isReplacing && searchMatches.length) {
+    clearTimeout(searchRefreshTimer);
+    searchRefreshTimer = setTimeout(refreshSearch, 80);
+  }
 });
 
 function scheduleSave() {
   setSaveStatus('saving');
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    localStorage.setItem(LS_CONTENT, JSON.stringify(quill.getContents()));
+    const delta = quill.getContents();
+    // Strip search-hl attributes so highlights are never persisted
+    const ops = delta.ops.map(op => {
+      if (op.attributes && 'search-hl' in op.attributes) {
+        const attrs = Object.assign({}, op.attributes);
+        delete attrs['search-hl'];
+        return Object.keys(attrs).length
+          ? Object.assign({}, op, { attributes: attrs })
+          : { insert: op.insert };
+      }
+      return op;
+    });
+    localStorage.setItem(LS_CONTENT, JSON.stringify({ ops }));
     setSaveStatus('saved');
   }, 600);
 }
@@ -1160,7 +1179,7 @@ function escapeRegex(s) {
 }
 
 function clearSearchHighlights() {
-  quill.formatText(0, quill.getLength(), 'search-hl', false, Quill.sources.SILENT);
+  _clearHighlightsOnly();
   searchMatches = [];
   searchCurrent = 0;
   document.getElementById('search-count').textContent = '';
@@ -1168,8 +1187,7 @@ function clearSearchHighlights() {
 
 function refreshSearch() {
   const query = document.getElementById('search-input').value;
-  // Clear without resetting current index
-  quill.formatText(0, quill.getLength(), 'search-hl', false, Quill.sources.SILENT);
+  _clearHighlightsOnly();
   searchMatches = [];
 
   if (!query) { document.getElementById('search-count').textContent = ''; return; }
@@ -1230,9 +1248,18 @@ function replaceOne() {
   if (!searchMatches.length) return;
   const m           = searchMatches[searchCurrent];
   const replacement = document.getElementById('replace-input').value;
-  quill.formatText(m.index, m.length, 'search-hl', false, Quill.sources.SILENT);
-  quill.deleteText(m.index, m.length, Quill.sources.USER);
-  quill.insertText(m.index, replacement, Quill.sources.USER);
+
+  isReplacing = true;
+  _clearHighlightsOnly();
+
+  // Single atomic delta: retain → delete → insert
+  const Delta = Quill.import('delta');
+  quill.updateContents(
+    new Delta().retain(m.index).delete(m.length).insert(replacement),
+    Quill.sources.USER
+  );
+
+  isReplacing = false;
   refreshSearch();
 }
 
@@ -1240,20 +1267,37 @@ function replaceAll() {
   const query       = document.getElementById('search-input').value;
   const replacement = document.getElementById('replace-input').value;
   if (!query) return;
-  clearSearchHighlights();
+
+  // Collect matches from plain text (no highlight offsets)
   const text = quill.getText();
   const re   = new RegExp(escapeRegex(query), 'g');
   const hits = [];
   let m;
   while ((m = re.exec(text)) !== null) hits.push({ index: m.index, length: m[0].length });
-  let offset = 0;
+  if (!hits.length) { showToast('一致なし'); return; }
+
+  isReplacing = true;
+  _clearHighlightsOnly();
+
+  // Build one Delta for all replacements — avoids per-hit text-change storms
+  const Delta = Quill.import('delta');
+  let delta = new Delta();
+  let lastIndex = 0;
   hits.forEach(h => {
-    quill.deleteText(h.index + offset, h.length, Quill.sources.USER);
-    quill.insertText(h.index + offset, replacement, Quill.sources.USER);
-    offset += replacement.length - h.length;
+    delta = delta.retain(h.index - lastIndex).delete(h.length).insert(replacement);
+    lastIndex = h.index + h.length;
   });
+  quill.updateContents(delta, Quill.sources.USER);
+
+  isReplacing = false;
   showToast(hits.length + ' 件を置換しました');
   refreshSearch();
+}
+
+// Clear only the highlight format without resetting searchMatches
+function _clearHighlightsOnly() {
+  const len = quill.getLength();
+  if (len > 1) quill.formatText(0, len - 1, 'search-hl', false, Quill.sources.SILENT);
 }
 
 // ── KEYBOARD SHORTCUTS ─────────────────────────────────────
