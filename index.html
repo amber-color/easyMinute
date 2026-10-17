@@ -682,7 +682,7 @@ white-space: nowrap;
 <button class="ql-clean"></button>
 </span>
 <span class="ql-formats">
-<button class="ql-timestamp" onclick="insertTimestamp()" title="タイムスタンプ挿入 (Ctrl+T)">
+<button class="ql-timestamp" onclick="insertTimestamp()" title="タイムスタンプ挿入 (Alt+T)">
 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
 <circle cx="12" cy="12" r="10"/>
 <polyline points="12 6 12 12 16 14"/>
@@ -699,7 +699,7 @@ white-space: nowrap;
 <!-- SEARCH PANEL -->
 <div id="search-panel" style="display:none">
 <div class="search-row">
-<input type="text" id="search-input" placeholder="検索…" oninput="refreshSearch()">
+<input type="text" id="search-input" placeholder="検索…" oninput="onSearchInput()">
 <span id="search-count" class="search-count"></span>
 <button class="icon-btn" onclick="searchPrev()" title="前へ (Shift+Enter)">
 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg>
@@ -724,7 +724,7 @@ white-space: nowrap;
 <div id="status-bar">
 <span id="save-status" class="saved">●&nbsp;保存済み</span>
 <span id="char-count">0 字</span>
-<span class="shortcut-hint">Ctrl+F: 検索 &nbsp;|&nbsp; Ctrl+R: 置換 &nbsp;|&nbsp; Ctrl+T: 時刻挿入 &nbsp;|&nbsp; Ctrl+Shift+S: 発言者追加</span>
+<span class="shortcut-hint">Ctrl+F: 検索 &nbsp;|&nbsp; Ctrl+R: 置換 &nbsp;|&nbsp; Alt+T: 時刻挿入 &nbsp;|&nbsp; Ctrl+Shift+S: 発言者追加</span>
 </div>
 
 <!-- MODAL -->
@@ -733,7 +733,7 @@ white-space: nowrap;
 <h2 id="modal-title">発言者を追加</h2>
 <label>名前</label>
 <input type="text" id="modal-input" placeholder="例：田中 一郎" maxlength="40"
-onkeydown="if(event.key==='Enter')modalConfirm()">
+onkeydown="if(event.key==='Enter'&&!isImeComposing(event))modalConfirm()">
 <div class="modal-actions">
 <button class="btn btn-outline" onclick="closeModal()">キャンセル</button>
 <button class="btn btn-primary" onclick="modalConfirm()">確定</button>
@@ -768,9 +768,20 @@ const LS_SPEAKERS = 'minutes_speakers_v1';
 const LS_CONTENT  = 'minutes_content_v1';
 const LS_HEADER   = 'minutes_header_v1';
 
+// Corrupt storage must not crash the whole app
+function loadJSON(key, fallback) {
+  const raw = localStorage.getItem(key);
+  if (!raw) return fallback;
+  try { return JSON.parse(raw); }
+  catch (e) {
+    localStorage.setItem(key + '_corrupt_backup', raw);
+    return fallback;
+  }
+}
+
 // Migrate old string[] to {type, name}[]
-const rawSpeakers = JSON.parse(localStorage.getItem(LS_SPEAKERS) || '[]');
-let speakers = rawSpeakers.map(item =>
+const rawSpeakers = loadJSON(LS_SPEAKERS, []);
+let speakers = (Array.isArray(rawSpeakers) ? rawSpeakers : []).map(item =>
   typeof item === 'string' ? { type: 'speaker', name: item } : item
 );
 
@@ -788,13 +799,14 @@ let searchRefreshTimer  = null;
 // ── QUILL INIT ─────────────────────────────────────────────
 const quill = new Quill('#editor', {
   theme: 'snow',
-  modules: { toolbar: '#quill-toolbar' },
+  // userOnly: keep SILENT highlight changes out of the undo stack
+  modules: { toolbar: '#quill-toolbar', history: { userOnly: true } },
   placeholder: '議事録を入力してください…'
 });
 
-const saved = localStorage.getItem(LS_CONTENT);
-if (saved) {
-  try { quill.setContents(JSON.parse(saved)); } catch(e) {}
+const saved = loadJSON(LS_CONTENT, null);
+if (saved && Array.isArray(saved.ops)) {
+  quill.setContents(stripSearchHl(saved), Quill.sources.SILENT);
 }
 updateCharCount();
 
@@ -805,30 +817,43 @@ quill.on('text-change', (delta, oldDelta, source) => {
   scheduleSave();
   if (!isReplacing && searchMatches.length) {
     clearTimeout(searchRefreshTimer);
-    searchRefreshTimer = setTimeout(refreshSearch, 80);
+    searchRefreshTimer = setTimeout(() => refreshSearch(false), 80);
   }
 });
+
+// Strip search-hl attributes so highlights are never persisted or exported
+function stripSearchHl(delta) {
+  const ops = delta.ops.map(op => {
+    if (op.attributes && 'search-hl' in op.attributes) {
+      const attrs = Object.assign({}, op.attributes);
+      delete attrs['search-hl'];
+      return Object.keys(attrs).length
+        ? Object.assign({}, op, { attributes: attrs })
+        : { insert: op.insert };
+    }
+    return op;
+  });
+  return { ops };
+}
+
+function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  localStorage.setItem(LS_CONTENT, JSON.stringify(stripSearchHl(quill.getContents())));
+  setSaveStatus('saved');
+}
 
 function scheduleSave() {
   setSaveStatus('saving');
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const delta = quill.getContents();
-    // Strip search-hl attributes so highlights are never persisted
-    const ops = delta.ops.map(op => {
-      if (op.attributes && 'search-hl' in op.attributes) {
-        const attrs = Object.assign({}, op.attributes);
-        delete attrs['search-hl'];
-        return Object.keys(attrs).length
-          ? Object.assign({}, op, { attributes: attrs })
-          : { insert: op.insert };
-      }
-      return op;
-    });
-    localStorage.setItem(LS_CONTENT, JSON.stringify({ ops }));
-    setSaveStatus('saved');
-  }, 600);
+  saveTimer = setTimeout(saveNow, 600);
 }
+
+// Flush a pending save when the page is reloaded or closed
+window.addEventListener('pagehide', () => { if (saveTimer) saveNow(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && saveTimer) saveNow();
+});
 
 function setSaveStatus(s) {
   const el = document.getElementById('save-status');
@@ -843,7 +868,7 @@ function updateCharCount() {
 
 // ── MEETING HEADER ─────────────────────────────────────────
 (function loadHeader() {
-  const h = JSON.parse(localStorage.getItem(LS_HEADER) || '{}');
+  const h = loadJSON(LS_HEADER, {}) || {};
   document.getElementById('h-title').value    = h.title    || '';
   document.getElementById('h-datetime').value = h.datetime || '';
   document.getElementById('h-location').value = h.location || '';
@@ -884,6 +909,12 @@ function saveSpeakers() {
   localStorage.setItem(LS_SPEAKERS, JSON.stringify(speakers));
 }
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
 function isHiddenByGroup(idx) {
   for (let i = idx - 1; i >= 0; i--) {
     if (speakers[i].type === 'group') return speakers[i].collapsed === true;
@@ -912,6 +943,7 @@ function renderSpeakers() {
   speakers.forEach((item, i) => {
     const el = document.createElement('div');
     el.dataset.idx = i;
+    const name = escapeHtml(item.name);
 
     if (item.type === 'group') {
       const chevron = item.collapsed
@@ -921,7 +953,7 @@ function renderSpeakers() {
       el.innerHTML = `
         <span class="drag-handle">⠿</span>
         <button class="icon-btn group-toggle" title="${item.collapsed ? '展開' : '折りたたむ'}" onclick="toggleGroup(${i})">${chevron}</button>
-        <span class="group-name">${item.name}</span>
+        <span class="group-name">${name}</span>
         <div class="speaker-actions">
           <button class="icon-btn" title="編集" onclick="openEditGroupModal(${i})">${editSVG}</button>
           <button class="icon-btn del" title="削除" onclick="deleteItem(${i})">${delSVG}</button>
@@ -931,7 +963,7 @@ function renderSpeakers() {
       if (isHiddenByGroup(i)) el.style.display = 'none';
       el.innerHTML = `
         <span class="drag-handle">⠿</span>
-        <button class="speaker-name-btn" title="${item.name}" onclick="insertSpeaker(${i})">${item.name}</button>
+        <button class="speaker-name-btn" title="${name}" onclick="insertSpeaker(${i})">${name}</button>
         <div class="speaker-actions">
           <button class="icon-btn" title="編集" onclick="openEditSpeakerModal(${i})">${editSVG}</button>
           <button class="icon-btn del" title="削除" onclick="deleteItem(${i})">${delSVG}</button>
@@ -1090,9 +1122,9 @@ function getHeaderText(fmt) {
     return h + '\n---\n\n';
   } else if (fmt === 'html') {
     let h = '<div class="meeting-header">';
-    if (title)    h += '<h1>' + title + '</h1>';
+    if (title)    h += '<h1>' + escapeHtml(title) + '</h1>';
     if (dtStr)    h += '<p><strong>日時:</strong> ' + dtStr + '</p>';
-    if (location) h += '<p><strong>場所:</strong> ' + location + '</p>';
+    if (location) h += '<p><strong>場所:</strong> ' + escapeHtml(location) + '</p>';
     return h + '<hr></div>';
   } else {
     let h = '';
@@ -1126,7 +1158,7 @@ pre { background: #f4f2ee; padding: 12px; border-radius: 4px; }
 .meeting-header h1 { margin: 0 0 8px; }
 .meeting-header p { margin: 2px 0; }
 </style></head>
-<body>${getHeaderText('html')}${quill.root.innerHTML}</body></html>`;
+<body>${getHeaderText('html')}${editorHtmlWithoutHighlights()}</body></html>`;
     filename = 'minutes.html'; mime = 'text/html';
   }
 
@@ -1136,6 +1168,12 @@ pre { background: #f4f2ee; padding: 12px; border-radius: 4px; }
   a.href = url; a.download = filename; a.click();
   URL.revokeObjectURL(url);
   showToast(filename + ' を出力しました');
+}
+
+function editorHtmlWithoutHighlights() {
+  const clone = quill.root.cloneNode(true);
+  clone.querySelectorAll('mark[data-search]').forEach(mk => mk.replaceWith(...mk.childNodes));
+  return clone.innerHTML;
 }
 
 // Delta → Markdown
@@ -1156,18 +1194,17 @@ function deltaToMarkdown(delta) {
   (delta.ops || []).forEach(op => {
     if (typeof op.insert !== 'string') return;
     const attrs = op.attributes || {};
-    for (let i = 0; i < op.insert.length; i++) {
-      const ch = op.insert[i];
-      if (ch === '\n') { flushLine(attrs); }
-      else {
-        let c = ch;
-        if (attrs.bold && attrs.italic) c = '***' + c + '***';
-        else if (attrs.bold)            c = '**'  + c + '**';
-        else if (attrs.italic)          c = '*'   + c + '*';
-        if (attrs.code)                 c = '`'   + c + '`';
-        lineBuffer += c;
-      }
-    }
+    // Wrap each run of text once, not each character (avoids "**太****字**")
+    op.insert.split('\n').forEach((part, j) => {
+      if (j > 0) flushLine(attrs);
+      if (!part) return;
+      let c = part;
+      if (attrs.bold && attrs.italic) c = '***' + c + '***';
+      else if (attrs.bold)            c = '**'  + c + '**';
+      else if (attrs.italic)          c = '*'   + c + '*';
+      if (attrs.code)                 c = '`'   + c + '`';
+      lineBuffer += c;
+    });
   });
   if (lineBuffer) flushLine();
   return md;
@@ -1185,7 +1222,9 @@ function clearSearchHighlights() {
   document.getElementById('search-count').textContent = '';
 }
 
-function refreshSearch() {
+// scroll=false when refreshing because the user edited the document,
+// so their caret position is left alone
+function refreshSearch(scroll = true) {
   const query = document.getElementById('search-input').value;
   _clearHighlightsOnly();
   searchMatches = [];
@@ -1205,17 +1244,38 @@ function refreshSearch() {
   }
 
   searchCurrent = Math.min(searchCurrent, searchMatches.length - 1);
-  applyHighlights();
+  applyHighlights(scroll);
 }
 
-function applyHighlights() {
+function onSearchInput() {
+  searchCurrent = 0;
+  refreshSearch();
+}
+
+function applyHighlights(scroll = true) {
+  // One SILENT delta for all matches instead of one formatText per match
+  const Delta = Quill.import('delta');
+  let delta = new Delta();
+  let lastIndex = 0;
   searchMatches.forEach((m, i) => {
-    quill.formatText(m.index, m.length, 'search-hl',
-      i === searchCurrent ? 'current' : 'match', Quill.sources.SILENT);
+    delta = delta.retain(m.index - lastIndex)
+                 .retain(m.length, { 'search-hl': i === searchCurrent ? 'current' : 'match' });
+    lastIndex = m.index + m.length;
   });
-  quill.setSelection(searchMatches[searchCurrent].index, 0, Quill.sources.SILENT);
+  quill.updateContents(delta, Quill.sources.SILENT);
+  if (scroll) scrollToMatch(searchMatches[searchCurrent]);
   document.getElementById('search-count').textContent =
     (searchCurrent + 1) + '/' + searchMatches.length;
+}
+
+// Scroll without quill.setSelection(), which focuses the editor and
+// steals keystrokes from the search box
+function scrollToMatch(m) {
+  const container = quill.container;
+  const b = quill.getBounds(m.index, m.length);
+  if (b.top < 0 || b.bottom > container.clientHeight) {
+    container.scrollTop += b.top - container.clientHeight / 3;
+  }
 }
 
 function searchNext() {
@@ -1246,11 +1306,16 @@ function closeSearch() {
 
 function replaceOne() {
   if (!searchMatches.length) return;
+  const query       = document.getElementById('search-input').value;
   const m           = searchMatches[searchCurrent];
   const replacement = document.getElementById('replace-input').value;
 
+  // Matches can be stale for up to 80ms after an edit; never replace the wrong text
+  if (quill.getText(m.index, m.length) !== query) { refreshSearch(); return; }
+
   isReplacing = true;
   _clearHighlightsOnly();
+  quill.history.cutoff(); // own undo step, not merged with recent typing
 
   // Single atomic delta: retain → delete → insert
   const Delta = Quill.import('delta');
@@ -1260,7 +1325,15 @@ function replaceOne() {
   );
 
   isReplacing = false;
-  refreshSearch();
+  // Move to the next match after the inserted text so a replacement that
+  // contains the query (e.g. "a" → "aa") isn't replaced again
+  searchCurrent = 0;
+  refreshSearch(false);
+  const next = searchMatches.findIndex(x => x.index >= m.index + replacement.length);
+  if (searchMatches.length) {
+    searchCurrent = next === -1 ? 0 : next;
+    applyHighlights();
+  }
 }
 
 function replaceAll() {
@@ -1278,6 +1351,7 @@ function replaceAll() {
 
   isReplacing = true;
   _clearHighlightsOnly();
+  quill.history.cutoff(); // own undo step, not merged with recent typing
 
   // Build one Delta for all replacements — avoids per-hit text-change storms
   const Delta = Quill.import('delta');
@@ -1301,18 +1375,29 @@ function _clearHighlightsOnly() {
 }
 
 // ── KEYBOARD SHORTCUTS ─────────────────────────────────────
+// Enter/Escape while a Japanese IME is composing must confirm the
+// conversion, not trigger app actions
+function isImeComposing(e) {
+  return e.isComposing || e.keyCode === 229;
+}
+
 document.addEventListener('keydown', e => {
+  if (isImeComposing(e)) return;
   const modalOpen  = document.getElementById('modal-overlay').style.display !== 'none';
   const searchOpen = document.getElementById('search-panel').style.display  !== 'none';
+  const mod = e.ctrlKey || e.metaKey;
+  const key = (e.key || '').toLowerCase();
 
-  if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 't') {
+  // Ctrl+T is reserved by Chrome/Edge (new tab) and can't be intercepted, so use Alt+T
+  if (e.altKey && !mod && !e.shiftKey && e.code === 'KeyT') {
     if (!modalOpen) { e.preventDefault(); insertTimestamp(); }
-  } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
+  } else if (mod && e.shiftKey && key === 's') {
     if (!modalOpen) { e.preventDefault(); openAddSpeakerModal(); }
-  } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
-    e.preventDefault(); openSearch(false);
-  } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'r') {
-    if (!modalOpen) { e.preventDefault(); openSearch(true); }
+  } else if (mod && !e.shiftKey && key === 'f') {
+    e.preventDefault(); if (!modalOpen) openSearch(false);
+  } else if (mod && !e.shiftKey && key === 'r') {
+    // Always block reload, even with the modal open
+    e.preventDefault(); if (!modalOpen) openSearch(true);
   } else if (e.key === 'Escape' && searchOpen) {
     closeSearch();
   } else if (searchOpen && e.key === 'Enter' &&
